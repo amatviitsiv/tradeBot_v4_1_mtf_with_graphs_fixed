@@ -4,3 +4,5 @@ pandas
 numpy
 python-dotenv
 matplotlib
+
+scikit-learn>=1.4,<2
