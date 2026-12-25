@@ -68,8 +68,3 @@ class BinanceREST:
             self._require_client().futures_klines,
             symbol=symbol.upper(), interval=interval, limit=limit,
         )
-
-    async def account_balance(self) -> list[dict[str, Any]]:
-        if not settings.has_private_api_credentials:
-            raise RuntimeError("Private API credentials are not configured")
-        return await self._call(self._require_client().futures_account_balance)

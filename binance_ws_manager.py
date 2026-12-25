@@ -14,14 +14,41 @@ logger = logging.getLogger(__name__)
 MessageCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
-class BinanceWSManager:
-    BASE_URL = "wss://fstream.binance.com/stream"
+def _canonical_stream_name(stream: str) -> str:
+    parts = stream.strip().split("@")
+    if not parts or not parts[0]:
+        return stream.strip()
+    parts[0] = parts[0].lower()
+    for index in range(1, len(parts)):
+        token = parts[index]
+        lowered = token.lower()
+        if lowered == "aggtrade":
+            parts[index] = "aggTrade"
+        elif lowered == "bookticker":
+            parts[index] = "bookTicker"
+        else:
+            parts[index] = lowered
+    return "@".join(parts)
 
-    def __init__(self, streams: Iterable[str], on_message: MessageCallback) -> None:
-        self.streams = tuple(dict.fromkeys(s.lower() for s in streams))
+
+class BinanceWSManager:
+    FUTURES_BASE_URL = "wss://fstream.binance.com/stream"
+    SPOT_BASE_URL = "wss://stream.binance.com:9443/stream"
+
+    def __init__(
+        self,
+        streams: Iterable[str],
+        on_message: MessageCallback,
+        *,
+        base_url: str | None = None,
+        name: str = "binance-public-ws",
+    ) -> None:
+        self.streams = tuple(dict.fromkeys(_canonical_stream_name(s) for s in streams))
         if not self.streams:
             raise ValueError("At least one stream is required")
         self.on_message = on_message
+        self.base_url = (base_url or self.FUTURES_BASE_URL).rstrip("?")
+        self.name = name
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._session: aiohttp.ClientSession | None = None
@@ -30,7 +57,7 @@ class BinanceWSManager:
     async def start(self) -> None:
         if self._task is None:
             self._stop.clear()
-            self._task = asyncio.create_task(self._run(), name="binance-public-ws")
+            self._task = asyncio.create_task(self._run(), name=self.name)
 
     async def stop(self) -> None:
         self._stop.set()
@@ -46,16 +73,16 @@ class BinanceWSManager:
 
     async def _run(self) -> None:
         delay = settings.ws_reconnect_min_seconds
-        url = f"{self.BASE_URL}?streams={'/'.join(self.streams)}"
+        url = f"{self.base_url}?streams={'/'.join(self.streams)}"
         while not self._stop.is_set():
             try:
                 if self._session is None or self._session.closed:
                     self._session = aiohttp.ClientSession()
-                logger.info("[WS] connecting: %s streams", len(self.streams))
+                logger.info("[WS:%s] connecting: %s streams", self.name, len(self.streams))
                 async with self._session.ws_connect(url, heartbeat=30) as ws:
                     self._ws = ws
                     delay = settings.ws_reconnect_min_seconds
-                    logger.info("[WS] connected")
+                    logger.info("[WS:%s] connected", self.name)
                     while not self._stop.is_set():
                         message = await asyncio.wait_for(
                             ws.receive(), timeout=settings.ws_receive_timeout_seconds
@@ -76,7 +103,7 @@ class BinanceWSManager:
                 break
             except Exception:
                 if not self._stop.is_set():
-                    logger.exception("[WS] connection failed")
+                    logger.exception("[WS:%s] connection failed", self.name)
             finally:
                 self._ws = None
             if not self._stop.is_set():
