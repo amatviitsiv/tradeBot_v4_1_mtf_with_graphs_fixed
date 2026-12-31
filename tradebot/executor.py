@@ -1,0 +1,173 @@
+"""Исполнение портфеля: PaperExecutor (виртуальный счёт) и FuturesExecutor (testnet/live)."""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from decimal import ROUND_DOWN, Decimal
+from pathlib import Path
+from typing import Any
+
+from tradebot.account import BTC, STOP, Account, Rules, plan
+
+logger = logging.getLogger(__name__)
+
+
+class State:
+    """JSON на диске, запись атомарная."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
+        tmp.replace(self.path)
+
+
+class PaperExecutor:
+    carry_supported = True
+
+    def __init__(self, state: State, equity0: float) -> None:
+        self.state = state
+        self.account = Account(**state.data["account"]) if "account" in state.data else Account(equity0)
+
+    def _save(self) -> None:
+        self.state.data["account"] = self.account.to_dict()
+        self.state.save()
+
+    async def start(self) -> None:
+        self._save()
+
+    async def equity(self, prices: dict[str, float], spot: float) -> float:
+        return self.account.equity(prices, spot)
+
+    async def held(self) -> dict[str, float]:
+        return dict(self.account.qty)
+
+    def settle_funding(self, feed: Any, prices: dict[str, float], until_ms: int) -> None:
+        """Начисления с прошлого раза. Вызывать ДО ребаланса: количество ещё прежнее."""
+        since = self.state.data.get("funding_ms", until_ms)
+        for s in list(self.account.qty):
+            if s in prices:
+                self.account.pay_funding(s, feed.rate_since(s, since, until_ms), prices[s])
+        self.state.data["funding_ms"] = until_ms
+        self._save()
+
+    async def rebalance(self, weights: dict[str, float], carry: float, prices: dict[str, float], spot: float,
+                        rules: dict[str, Rules], band: float) -> int:
+        orders = self.account.rebalance(weights, carry, prices, spot, rules, band)
+        self._save()
+        return len(orders)
+
+    async def watch(self, prices: dict[str, float]) -> list[str]:
+        events = []
+        for s, q in list(self.account.qty.items()):
+            if s == BTC or s not in prices:
+                continue
+            stop = self.account.stop_price(s)
+            if prices[s] <= stop if q > 0 else prices[s] >= stop:
+                self.account.trade(s, -q, prices[s])
+                events.append(f"СТОП {s} @ {prices[s]:g}")
+        if events:
+            self._save()
+        return events
+
+    async def flatten(self, prices: dict[str, float], spot: float) -> None:
+        self.account.flatten(prices, spot)
+        self._save()
+
+
+class FuturesExecutor:
+    """Только фьючерсы, One-way режим. Спот-нога здесь не исполняется.
+
+    Аварийные стопы стоят на бирже. Бот управляет всем фьючерсным счётом, поэтому
+    при первом запуске счёт должен быть без позиций.
+    """
+    carry_supported = False
+
+    def __init__(self, rest: Any, state: State) -> None:
+        self.rest, self.state, self.ticks = rest, state, {}
+
+    async def start(self) -> None:
+        if (await self.rest.signed("get", "positionSide/dual"))["dualSidePosition"]:
+            raise RuntimeError("Нужен One-way режим позиций; переключите его в настройках Binance")
+        for s in (await self.rest.exchange_info())["symbols"]:
+            f = {x["filterType"]: x for x in s["filters"]}
+            self.ticks[s["symbol"]] = (f["PRICE_FILTER"]["tickSize"], f["LOT_SIZE"]["stepSize"])
+        if not self.state.data.get("owned"):
+            if await self.held():
+                raise RuntimeError("На фьючерсном счёте уже есть позиции. Закройте их или дайте боту отдельный счёт")
+            self.state.data["owned"] = True
+            self.state.save()
+
+    async def equity(self, prices: dict[str, float], spot: float) -> float:
+        return float((await self.rest.signed("get", "account"))["totalMarginBalance"])
+
+    async def held(self) -> dict[str, float]:
+        rows = await self.rest.signed("get", "positionRisk")
+        return {r["symbol"]: float(r["positionAmt"]) for r in rows if float(r["positionAmt"])}
+
+    def settle_funding(self, feed: Any, prices: dict[str, float], until_ms: int) -> None:
+        """Биржа начисляет funding сама."""
+
+    @staticmethod
+    def _text(value: float, step: str) -> str:
+        unit = Decimal(step).normalize()
+        return format((Decimal(str(abs(value))) / unit).to_integral_value(ROUND_DOWN) * unit, "f")
+
+    async def _market(self, symbol: str, delta: float, reduce: bool) -> None:
+        extra = {"reduceOnly": "true"} if reduce else {}
+        await self.rest.signed("post", "order", symbol=symbol, side="BUY" if delta > 0 else "SELL",
+                               type="MARKET", quantity=self._text(delta, self.ticks[symbol][1]), **extra)
+
+    async def rebalance(self, weights: dict[str, float], carry: float, prices: dict[str, float], spot: float,
+                        rules: dict[str, Rules], band: float) -> int:
+        """До трёх проходов: каждый заново читает позиции, поэтому потерянный ответ не удвоит ордер."""
+        equity, sent = await self.equity(prices, spot), 0
+        for _ in range(3):
+            targets = {s: w for s, w in weights.items() if s in self.ticks}
+            orders = plan(targets, await self.held(), prices, equity, rules, band)
+            if not orders:
+                break
+            failed = 0
+            for symbol, delta, reduce in orders:
+                try:
+                    await self._market(symbol, delta, reduce)
+                    sent += 1
+                except Exception as exc:
+                    failed += 1
+                    logger.error("%s: ордер не принят: %s", symbol, exc)
+            if not failed:
+                break
+        await self.protect(prices)
+        return sent
+
+    async def protect(self, prices: dict[str, float]) -> None:
+        """Ровно один свежий стоп на позицию; без стопа позиция закрывается."""
+        rows = await self.rest.signed("get", "openAlgoOrders")
+        rows = rows.get("orders", []) if isinstance(rows, dict) else rows
+        for r in rows:
+            if str(r.get("clientAlgoId", "")).startswith("tbP"):
+                await self.rest.signed("delete", "algoOrder", clientAlgoId=r["clientAlgoId"])
+        stamp = int(time.time())
+        for symbol, q in (await self.held()).items():
+            stop = prices[symbol] * (1 - STOP if q > 0 else 1 + STOP)
+            try:
+                await self.rest.signed("post", "algoOrder", algoType="CONDITIONAL", symbol=symbol,
+                                       side="SELL" if q > 0 else "BUY", type="STOP_MARKET",
+                                       triggerPrice=self._text(stop, self.ticks[symbol][0]), closePosition="true",
+                                       workingType="MARK_PRICE", clientAlgoId=f"tbP{stamp}{symbol}"[:36])
+            except Exception:
+                logger.exception("%s: стоп не поставлен, закрываю позицию", symbol)
+                await self._market(symbol, -q, True)
+
+    async def watch(self, prices: dict[str, float]) -> list[str]:
+        return []
+
+    async def flatten(self, prices: dict[str, float], spot: float) -> None:
+        for symbol, q in (await self.held()).items():
+            await self._market(symbol, -q, True)
+        await self.protect(prices)
