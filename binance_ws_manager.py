@@ -32,7 +32,7 @@ def _canonical_stream_name(stream: str) -> str:
 
 
 class BinanceWSManager:
-    FUTURES_BASE_URL = "wss://fstream.binance.com/stream"
+    FUTURES_BASE_URL = "wss://fstream.binance.com/market/stream"  # /stream отключён 2026-04-23
     SPOT_BASE_URL = "wss://stream.binance.com:9443/stream"
 
     def __init__(

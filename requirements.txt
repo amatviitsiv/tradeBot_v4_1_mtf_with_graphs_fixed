@@ -1,4 +1,8 @@
 python-binance==1.0.19
 aiohttp
 python-dotenv
+numpy
+pandas>=2.3,<3
 pytest
+# только для research/wf_model.py
+scikit-learn

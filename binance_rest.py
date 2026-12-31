@@ -15,17 +15,20 @@ T = TypeVar("T")
 
 
 class BinanceREST:
-    """Minimal Binance USDT-M REST gateway without strategy/order logic."""
+    """Minimal Binance USDT-M REST gateway without strategy logic."""
 
-    def __init__(self, max_retries: int = 5) -> None:
+    def __init__(self, max_retries: int = 5, *, public: bool = False) -> None:
+        """public: только рыночные данные основной биржи, без ключей (сигналы считаем по ним всегда)."""
+        self.public = public
         self.max_retries = max_retries
         self.client: AsyncClient | None = None
 
     async def connect(self) -> None:
+        AsyncClient.FUTURES_TESTNET_URL = "https://demo-fapi.binance.com/fapi"
         self.client = await AsyncClient.create(
-            api_key=settings.binance_api_key or None,
-            api_secret=settings.binance_api_secret or None,
-            testnet=settings.binance_testnet,
+            api_key=None if self.public else settings.binance_api_key or None,
+            api_secret=None if self.public else settings.binance_api_secret or None,
+            testnet=settings.binance_testnet and not self.public,
         )
         await self.ping()
 
@@ -68,3 +71,30 @@ class BinanceREST:
             self._require_client().futures_klines,
             symbol=symbol.upper(), interval=interval, limit=limit,
         )
+
+    async def klines_since(self, symbol: str, interval: str, start_ms: int) -> list[Any]:
+        return await self._call(
+            self._require_client().futures_klines,
+            symbol=symbol.upper(), interval=interval, startTime=start_ms, limit=1500,
+        )
+
+    async def funding(self, symbol: str, start_ms: int | None = None, limit: int = 100) -> list[Any]:
+        params: dict[str, Any] = {"symbol": symbol.upper(), "limit": limit}
+        if start_ms is not None:
+            params["startTime"] = start_ms
+        return await self._call(self._require_client().futures_funding_rate, **params)
+
+    async def futures_prices(self) -> dict[str, float]:
+        rows = await self._call(self._require_client().futures_symbol_ticker)
+        return {r["symbol"]: float(r["price"]) for r in rows}
+
+    async def spot_price(self, symbol: str) -> float:
+        return float((await self._call(self._require_client().get_symbol_ticker, symbol=symbol))["price"])
+
+    async def signed(self, method: str, path: str, **params: Any) -> Any:
+        """Подписанный запрос БЕЗ повторов: слепой повтор ордера открыл бы вторую позицию."""
+        client = self._require_client()
+        # v1 этих двух путей биржа отключила, а python-binance 1.0.19 не знает про v3.
+        version = "v3" if path in {"account", "positionRisk"} else "v1"
+        base = client.FUTURES_TESTNET_URL if client.testnet else client.FUTURES_URL
+        return await client._request(method, f"{base}/{version}/{path}", True, True, data=params)

@@ -31,10 +31,20 @@ def _float(name: str, default: float) -> float:
 class Settings:
     binance_api_key: str = os.getenv("BINANCE_API_KEY", "")
     binance_api_secret: str = os.getenv("BINANCE_API_SECRET", "")
-    binance_testnet: bool = _bool("BINANCE_TESTNET", False)
+    # paper: виртуальный счёт на реальных ценах; testnet: демо-биржа; live: реальные деньги
+    trading_mode: str = os.getenv("TRADING_MODE", "paper").strip().lower()
+    live_confirm: bool = os.getenv("LIVE_CONFIRM", "") == "I_ACCEPT_REAL_LOSSES"
+    paper_equity: float = _float("PAPER_EQUITY", 10_000.0)
+    risk_per_trade: float = _float("RISK_PER_TRADE", 0.005)
+    max_drawdown: float = _float("MAX_DRAWDOWN", 0.15)
+    risk_scale: float = _float("RISK_SCALE", 1.0)
+    binance_testnet: bool = os.getenv("TRADING_MODE", "paper").strip().lower() == "testnet"
     symbols: tuple[str, ...] = tuple(
         symbol.strip().upper()
-        for symbol in os.getenv("SYMBOLS", "BTCUSDT,ETHUSDT").split(",")
+        for symbol in os.getenv(
+            "SYMBOLS",
+            "BTCUSDT,ETHUSDT,SOLUSDT",
+        ).split(",")
         if symbol.strip()
     )
     telegram_enabled: bool = _bool("TELEGRAM_ENABLED", False)
