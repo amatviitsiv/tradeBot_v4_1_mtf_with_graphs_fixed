@@ -111,9 +111,10 @@ def test_paper_restart_and_stop(tmp_path):
 class FakeExchange:
     def __init__(self):
         self.pos, self.algo, self.lose_reply, self.reject_stop, self.orders = {}, [], False, False, 0
+        self.leverage, self.halted = [], set()
 
     async def exchange_info(self):
-        return {"symbols": [{"symbol": s, "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+        return {"symbols": [{"symbol": s, "status": "PENDING_TRADING" if s in self.halted else "TRADING", "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
                                                       {"filterType": "LOT_SIZE", "stepSize": "0.001"}]} for s in PX]}
 
     async def signed(self, method, path, **p):
@@ -131,6 +132,8 @@ class FakeExchange:
             if self.reject_stop:
                 raise RuntimeError("отказ")
             self.algo.append(p)
+        elif path == "leverage":
+            self.leverage.append((p["symbol"], p["leverage"]))
         elif path == "order":
             self.orders += 1
             q = float(p["quantity"]) * (1 if p["side"] == "BUY" else -1)
@@ -157,6 +160,18 @@ def test_lost_reply_does_not_double_the_position(tmp_path):
             "BTCUSDT": ("SELL", "70.0"), "ETHUSDT": ("BUY", "13.0")}
         await ex.rebalance({"ETHUSDT": -0.5}, 0, PX, 100, {}, 0.0025)
         assert [a["symbol"] for a in fake.algo] == ["ETHUSDT"] and fake.pos["BTCUSDT"] == 0
+    asyncio.run(go())
+
+
+def test_untradable_coin_is_skipped_and_leverage_set_once(tmp_path):
+    async def go():
+        fake, ex = exchange(tmp_path)
+        await ex.start()
+        fake.halted = {"ETHUSDT"}               # статус сменился уже после запуска
+        for weight in (0.5, 0.8):
+            await ex.rebalance({"BTCUSDT": weight, "ETHUSDT": 0.5}, 0, PX, 100, {}, 0)
+        assert fake.pos == {"BTCUSDT": 8} and fake.orders == 2
+        assert fake.leverage == [("BTCUSDT", 5)]
     asyncio.run(go())
 
 
