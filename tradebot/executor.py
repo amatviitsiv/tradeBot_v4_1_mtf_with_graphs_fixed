@@ -11,6 +11,7 @@ from typing import Any
 from tradebot.account import BTC, STOP, Account, Rules, plan
 
 logger = logging.getLogger(__name__)
+LEVERAGE = 5            # лимит биржи на монету, не размер позиции; с запасом больше MAX_GROSS
 
 
 class State:
@@ -93,18 +94,32 @@ class FuturesExecutor:
     carry_supported = False
 
     def __init__(self, rest: Any, state: State) -> None:
-        self.rest, self.state, self.ticks = rest, state, {}
+        self.rest, self.state, self.ticks, self.open = rest, state, {}, set()
 
     async def start(self) -> None:
         if (await self.rest.signed("get", "positionSide/dual"))["dualSidePosition"]:
             raise RuntimeError("Нужен One-way режим позиций; переключите его в настройках Binance")
-        for s in (await self.rest.exchange_info())["symbols"]:
-            f = {x["filterType"]: x for x in s["filters"]}
-            self.ticks[s["symbol"]] = (f["PRICE_FILTER"]["tickSize"], f["LOT_SIZE"]["stepSize"])
+        await self._load_symbols()
         if not self.state.data.get("owned"):
             if await self.held():
                 raise RuntimeError("На фьючерсном счёте уже есть позиции. Закройте их или дайте боту отдельный счёт")
             self.state.data["owned"] = True
+            self.state.save()
+
+    async def _load_symbols(self) -> None:
+        """Справочник биржи, где стоят ордера: у демо список торгуемых монет короче, чем у основной."""
+        symbols = (await self.rest.exchange_info())["symbols"]
+        for s in symbols:
+            f = {x["filterType"]: x for x in s["filters"]}
+            self.ticks[s["symbol"]] = (f["PRICE_FILTER"]["tickSize"], f["LOT_SIZE"]["stepSize"])
+        self.open = {s["symbol"] for s in symbols if s["status"] == "TRADING"}
+
+    async def _set_leverage(self, symbol: str) -> None:
+        """Один раз на монету: при плече 20x по умолчанию биржа может отказать с кодом -2027."""
+        done = self.state.data.setdefault("leverage", {})
+        if done.get(symbol) != LEVERAGE:
+            await self.rest.signed("post", "leverage", symbol=symbol, leverage=LEVERAGE)
+            done[symbol] = LEVERAGE
             self.state.save()
 
     async def equity(self, prices: dict[str, float], spot: float) -> float:
@@ -134,15 +149,21 @@ class FuturesExecutor:
     async def rebalance(self, weights: dict[str, float], carry: float, prices: dict[str, float], spot: float,
                         rules: dict[str, Rules], band: float) -> int:
         """До трёх проходов: каждый заново читает позиции, поэтому потерянный ответ не удвоит ордер."""
+        await self._load_symbols()
+        skipped = sorted(s for s, w in weights.items() if s not in self.open and abs(w) >= band)
+        if skipped:
+            logger.warning("Нет торгов на этой бирже, пропускаю: %s", ", ".join(skipped))
         equity, sent = await self.equity(prices, spot), 0
         for _ in range(3):
-            targets = {s: w for s, w in weights.items() if s in self.ticks}
+            targets = {s: w for s, w in weights.items() if s in self.open}
             orders = plan(targets, await self.held(), prices, equity, rules, band)
             if not orders:
                 break
             failed = 0
             for symbol, delta, reduce in orders:
                 try:
+                    if not reduce:
+                        await self._set_leverage(symbol)
                     await self._market(symbol, delta, reduce)
                     sent += 1
                 except Exception as exc:
