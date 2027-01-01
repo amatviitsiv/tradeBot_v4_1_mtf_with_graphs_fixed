@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from live_runner import status_text
 from tradebot.account import FEE, SLIP_MAJOR, SPOT_FEE, STOP, Account, Rules, plan, round_down
 from tradebot.executor import FuturesExecutor, PaperExecutor, State
 from tradebot.portfolio import MAX_GROSS, target_weights
@@ -68,6 +69,21 @@ def test_carry_is_price_neutral_and_earns_funding():
     assert a.equity({"BTCUSDT": 150}, 150) == pytest.approx(before, rel=1e-3)
     a.pay_funding("BTCUSDT", 0.001, 100)
     assert a.funding == pytest.approx(3, rel=1e-3)
+
+
+def test_status_parts_sum_to_total():
+    a = Account(9000)
+    a.rebalance({"ETHUSDT": 0.2}, 1 / 3, PX, 100, {}, 0)
+    a.pay_funding("BTCUSDT", 0.001, 100)
+    now = {"BTCUSDT": 120.0, "ETHUSDT": 11.0}
+    a.trade("ETHUSDT", -50, 11.0)           # часть прибыли зафиксирована
+    equity = a.equity(now, 121)
+    text = status_text(equity, {"peak": 20000}, [(s, q, a.entry[s]) for s, q in a.qty.items()], now, 121, a, 9000)
+    parts = [float(x.split()[-1]) for x in text.splitlines()[3:7]]
+    assert sum(parts) == pytest.approx(equity - 9000, abs=0.03)
+    assert parts[1] == pytest.approx(a.spot * 21 + 50, abs=0.01)
+    assert "short" in text and "+10.0%" in text and "-20.0%" in text
+    assert "funding" not in status_text(100, {}, [("ETHUSDT", 1, 10)], now, 121, None, 9000)
 
 
 def test_tradable_filters():

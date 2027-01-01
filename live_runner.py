@@ -2,7 +2,7 @@
 
     python live_runner.py              # работать постоянно, ребаланс раз в день после 00:05 UTC
     python live_runner.py --once       # показать целевые позиции на сегодня и выйти
-    python live_runner.py --status     # состояние виртуального счёта
+    python live_runner.py --status     # счёт, прибыль по позициям, спот, funding и комиссии
     python live_runner.py --reset-halt # снять остановку после срабатывания лимита просадки
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from binance_rest import BinanceREST
 from config import settings
 from logger_setup import setup_logging
 from telegram_notifier import TelegramNotifier
-from tradebot.account import BTC
+from tradebot.account import BTC, Account
 from tradebot.executor import FuturesExecutor, PaperExecutor, State
 from tradebot.portfolio import CARRY, target_weights
 from tradebot.replay import BAND
@@ -32,6 +32,37 @@ AFTER_MIDNIGHT_MS = 5 * 60_000
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def status_text(equity: float, state: dict, positions: list[tuple[str, float, float]], prices: dict[str, float],
+                spot: float, account: Account | None, start: float) -> str:
+    """Отчёт --status. account есть только у виртуального счёта; строки «Из чего сложилось» дают итог точно."""
+    peak = max(state.get("peak", equity), equity)
+    lines = [f"Счёт {equity:.2f} USDT, просадка от максимума {1 - equity / peak:.2%} "
+             f"(остановка при {settings.max_drawdown:.0%}), "
+             f"{'ОСТАНОВЛЕН' if state.get('halted') else 'работает'}"]
+    if state.get("day"):
+        lines.append(f"Последний ребаланс: {pd.Timestamp(state['day'], unit='ms'):%Y-%m-%d}")
+    rows = [(s, q, entry, prices.get(s, entry)) for s, q, entry in positions]
+    unrealized = sum(q * (px - entry) for _, q, entry, px in rows)
+    if account:
+        total = equity - start
+        lines += ["", f"Итого с начала: {total:+.2f} USDT ({total / start:+.2%}). Из чего сложилось:",
+                  f"  открытые фьючерсы           {unrealized:+10.2f}",
+                  f"  спот BTC и закрытые сделки  {total - unrealized - account.funding + account.costs:+10.2f}",
+                  f"  funding                     {account.funding:+10.2f}",
+                  f"  комиссии и проскальзывание  {-account.costs:+10.2f}"]
+        if account.spot:
+            short = -account.qty.get(BTC, 0.0)
+            lines += ["", f"Спот BTC: {account.spot:.5f} BTC = {account.spot * spot:.2f} USDT, шорт фьючерса "
+                          f"{short:.3f} BTC, разница {(account.spot - short) * spot:+.2f} USDT"]
+    lines += ["", f"Фьючерсы, позиций {len(rows)}:",
+              f"  {'монета':<14}{'':<6}{'размер':>10}{'вход':>13}{'цена':>13}{'прибыль':>10}{'ход':>8}"]
+    for s, q, entry, px in sorted(rows, key=lambda r: -abs(r[1] * r[3])):
+        move = (px / entry - 1) * (1 if q > 0 else -1)
+        lines.append(f"  {s:<14}{'long' if q > 0 else 'short':<6}{abs(q) * px:>10.2f}{entry:>13.6g}{px:>13.6g}"
+                     f"{q * (px - entry):>+10.2f}{move:>+8.1%}")
+    return "\n".join(lines)
 
 
 class Bot:
@@ -149,11 +180,9 @@ class Bot:
         await self.connect()
         try:
             prices, spot = await self.quotes()
-            equity = await self.executor.equity(prices, spot)
-            print(f"счёт {equity:.2f} USDT, максимум {self.state.data.get('peak', equity):.2f}, "
-                  f"остановлен: {bool(self.state.data.get('halted'))}")
-            for s, q in sorted((await self.executor.held()).items(), key=lambda x: -abs(x[1] * prices[x[0]])):
-                print(f"  {s:14s} {q * prices[s]:+10.2f} USDT")
+            print(status_text(await self.executor.equity(prices, spot), self.state.data,
+                              await self.executor.positions(), prices, spot,
+                              getattr(self.executor, "account", None), settings.paper_equity))
         finally:
             await self.close()
 

@@ -47,6 +47,10 @@ class PaperExecutor:
     async def held(self) -> dict[str, float]:
         return dict(self.account.qty)
 
+    async def positions(self) -> list[tuple[str, float, float]]:
+        """(символ, количество со знаком, средняя цена входа)."""
+        return [(s, q, self.account.entry[s]) for s, q in self.account.qty.items()]
+
     def settle_funding(self, feed: Any, prices: dict[str, float], until_ms: int) -> None:
         """Начисления с прошлого раза. Вызывать ДО ребаланса: количество ещё прежнее."""
         since = self.state.data.get("funding_ms", until_ms)
@@ -109,6 +113,10 @@ class FuturesExecutor:
     async def held(self) -> dict[str, float]:
         rows = await self.rest.signed("get", "positionRisk")
         return {r["symbol"]: float(r["positionAmt"]) for r in rows if float(r["positionAmt"])}
+
+    async def positions(self) -> list[tuple[str, float, float]]:
+        rows = await self.rest.signed("get", "positionRisk")
+        return [(r["symbol"], float(r["positionAmt"]), float(r["entryPrice"])) for r in rows if float(r["positionAmt"])]
 
     def settle_funding(self, feed: Any, prices: dict[str, float], until_ms: int) -> None:
         """Биржа начисляет funding сама."""
