@@ -3,6 +3,7 @@
     python live_runner.py              # работать постоянно, ребаланс раз в день после 00:05 UTC
     python live_runner.py --once       # показать целевые позиции на сегодня и выйти
     python live_runner.py --status     # счёт, прибыль по позициям, спот, funding и комиссии
+    python live_runner.py --force-rebalance # ребаланс при следующем запуске, не дожидаясь ночи
     python live_runner.py --reset-halt # снять остановку после срабатывания лимита просадки
 """
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -35,8 +37,12 @@ def now_ms() -> int:
 
 
 def status_text(equity: float, state: dict, positions: list[tuple[str, float, float]], prices: dict[str, float],
-                spot: float, account: Account | None, start: float, spot_btc: float = 0.0) -> str:
-    """Отчёт --status. account есть только у виртуального счёта; строки «Из чего сложилось» дают итог точно."""
+                spot: float, account: Account | None, start: float, spot_btc: float = 0.0,
+                compact: bool = False) -> str:
+    """Отчёт --status. account есть только у виртуального счёта; строки «Из чего сложилось» дают итог точно.
+
+    compact: таблица без цен, чтобы строка помещалась на экран телефона.
+    """
     peak = max(state.get("peak", equity), equity)
     lines = [f"Счёт {equity:.2f} USDT, просадка от максимума {1 - equity / peak:.2%} "
              f"(остановка при {settings.max_drawdown:.0%}), "
@@ -57,10 +63,16 @@ def status_text(equity: float, state: dict, positions: list[tuple[str, float, fl
         short = -sum(q for s, q, _ in positions if s == BTC)
         lines += ["", f"Спот BTC: {spot_btc:.5f} BTC = {spot_btc * spot:.2f} USDT, шорт фьючерса "
                       f"{short:.3f} BTC, разница {(spot_btc - short) * spot:+.2f} USDT"]
-    lines += ["", f"Фьючерсы, позиций {len(rows)}:",
-              f"  {'монета':<14}{'':<6}{'размер':>10}{'вход':>13}{'цена':>13}{'прибыль':>10}{'ход':>8}"]
+    if compact:
+        lines += ["", f"{'монета':<12}{'':<2}{'размер':>7}{'прибыль':>8}{'ход':>7}"]
+    else:
+        lines += ["", f"Фьючерсы, позиций {len(rows)}:", f"  {'монета':<14}{'':<6}{'размер':>10}{'вход':>13}{'цена':>13}{'прибыль':>10}{'ход':>8}"]
     for s, q, entry, px in sorted(rows, key=lambda r: -abs(r[1] * r[3])):
         move = (px / entry - 1) * (1 if q > 0 else -1)
+        if compact:
+            lines.append(f"{s.removesuffix('USDT')[:11]:<12}{'L' if q > 0 else 'S':<2}{abs(q) * px:>7.0f}"
+                         f"{q * (px - entry):>+8.2f}{move:>+7.1%}")
+            continue
         lines.append(f"  {s:<14}{'long' if q > 0 else 'short':<6}{abs(q) * px:>10.2f}{entry:>13.6g}{px:>13.6g}"
                      f"{q * (px - entry):>+10.2f}{move:>+8.1%}")
     return "\n".join(lines)
@@ -112,7 +124,13 @@ class Bot:
         self.state.save()
         equity, held = await self.executor.equity(prices, spot), await self.executor.held()
         gross = sum(abs(q) * prices[s] for s, q in held.items()) / equity
-        await self.say(f"Ребаланс: ордеров {sent}, позиций {len(held)}, плечо {gross:.2f}, счёт {equity:.2f} USDT")
+        await self.say(f"Ребаланс: ордеров {sent}, позиций {len(held)}, плечо {gross:.2f}, счёт {equity:.2f} USDT",
+                       await self.report(prices, spot))
+
+    async def report(self, prices: dict[str, float], spot: float, compact: bool = True) -> str:
+        return status_text(await self.executor.equity(prices, spot), self.state.data, await self.executor.positions(),
+                           prices, spot, getattr(self.executor, "account", None), settings.paper_equity,
+                           0.0 if self.mode == "paper" else self.executor.spot.btc, compact)
 
     async def guard(self, prices: dict[str, float], spot: float) -> None:
         equity = await self.executor.equity(prices, spot)
@@ -140,9 +158,12 @@ class Bot:
                 and now_ms() - today >= AFTER_MIDNIGHT_MS):
             await self.rebalance(today)
 
-    async def say(self, text: str) -> None:
+    async def say(self, text: str, report: str = "") -> None:
+        """В лог идёт только text, в Telegram ещё и отчёт: шапка текстом, позиции таблицей."""
         logger.info(text)
-        await self.tg.send(f"[{self.mode}] {text}")
+        head, _, table = report.rpartition("\n\n")
+        head = re.sub(r" {2,}", " ", head)
+        await self.tg.send(f"[{self.mode}] {text}" + (f"\n\n{head}" if head else ""), table)
 
     async def run(self) -> None:
         await self.connect()
@@ -181,10 +202,7 @@ class Bot:
         await self.connect()
         try:
             prices, spot = await self.quotes()
-            print(status_text(await self.executor.equity(prices, spot), self.state.data,
-                              await self.executor.positions(), prices, spot,
-                              getattr(self.executor, "account", None), settings.paper_equity,
-                              0.0 if self.mode == "paper" else self.executor.spot.btc))
+            print(await self.report(prices, spot, compact=False))
         finally:
             await self.close()
 
@@ -194,9 +212,15 @@ def main() -> None:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--reset-halt", action="store_true")
+    parser.add_argument("--force-rebalance", action="store_true")
     args = parser.parse_args()
     setup_logging(log_file="portfolio.log", level=getattr(logging, settings.log_level, logging.INFO))
     bot = Bot()
+    if args.force_rebalance:
+        bot.state.data["day"] = 0
+        bot.state.save()
+        print("Ребаланс пройдёт сразу после запуска бота. Бот в этот момент должен быть остановлен")
+        return
     if args.reset_halt:
         bot.state.data.pop("halted", None)
         bot.state.data.pop("peak", None)
