@@ -205,10 +205,6 @@ class FuturesExecutor:
         await self.protect(prices)
         self.state.data["btc_futures"] = held.get(BTC, 0.0)
         self.state.save()
-        gross, margin = sum(abs(q) * prices.get(s, 0.0) for s, q in held.items()), await self._margin()
-        if gross > 3 * margin:
-            logger.warning("Мало маржи: позиций на %.0f при %.0f USDT на фьючерсах. "
-                           "Переведите USDT со спота на фьючерсный кошелёк", gross, margin)
         if not balanced:
             raise RuntimeError("шорт BTC больше нужного и не уменьшился, повторю ребаланс")
         return sent
@@ -246,16 +242,29 @@ class FuturesExecutor:
         """Две ноги связки разошлись между ребалансами: вернуть их на место внеочередным ребалансом."""
         if not self.spot.active:
             return []
-        reason = "ордер на споте прояснился с задержкой" if await self.spot.settle() else ""
+        events, reason = [], "ордер на споте прояснился с задержкой" if await self.spot.settle() else ""
         expected = self.state.data.get("btc_futures")
-        if not reason and not self.spot.flat and expected is not None:
-            if abs((await self.held()).get(BTC, 0.0) - expected) > 0.1 * self.spot.btc:
+        if not self.spot.flat:
+            held = await self.held()
+            if not reason and expected is not None and abs(held.get(BTC, 0.0) - expected) > 0.1 * self.spot.btc:
                 reason = "позиция BTC на фьючерсах изменилась без участия бота"
-        if not reason:
+            events += await self._margin_warning(sum(abs(q) * prices.get(s, 0.0) for s, q in held.items()))
+        if reason:
+            self.state.data["day"] = 0
+            self.state.save()
+            events.append(f"Внеочередной ребаланс: {reason}")
+        return events
+
+    async def _margin_warning(self, gross: float) -> list[str]:
+        """Не чаще раза в сутки. Рост BTC уводит деньги с фьючерсов на спот, обратно их переводит человек."""
+        margin, today = await self._margin(), int(time.time() // 86400)
+        if gross <= 3 * margin or self.state.data.get("margin_warned") == today:
             return []
-        self.state.data["day"] = 0
+        self.state.data["margin_warned"] = today
         self.state.save()
-        return [f"Внеочередной ребаланс: {reason}"]
+        need = gross / 2.5 - margin
+        return [f"МАЛО МАРЖИ: позиций на {gross:.0f} USDT, а на фьючерсном кошельке {margin:.0f}. Переведите со спота "
+                f"на фьючерсы около {need:.0f} USDT, уменьшите SPOT_BUDGET на ту же сумму и перезапустите бота"]
 
     async def flatten(self, prices: dict[str, float], spot: float) -> None:
         """Одна неудача не мешает закрыть остальное; недозакрытое повторяется на следующем цикле."""

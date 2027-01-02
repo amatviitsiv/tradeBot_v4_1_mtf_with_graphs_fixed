@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import urllib.request
@@ -18,15 +19,15 @@ class TelegramNotifier:
         if self.enabled and (not self.token or not self.chat_id):
             logger.warning("[TG] enabled, but token/chat_id is missing")
 
-    def _send_sync(self, text: str) -> None:
+    def _send_sync(self, text: str, table: str = "") -> None:
         if not self.enabled or not self.token or not self.chat_id:
             return
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
-        body = json.dumps({
-            "chat_id": self.chat_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        }).encode("utf-8")
+        message = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
+        if table:       # таблица моноширинным шрифтом; лимит Telegram 4096 символов
+            table = table if len(table) <= 3000 else table[:3000].rsplit("\n", 1)[0] + "\n..."
+            message |= {"text": f"{html.escape(text[:900])}\n<pre>{html.escape(table)}</pre>", "parse_mode": "HTML"}
+        body = json.dumps(message).encode("utf-8")
         request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
@@ -35,8 +36,8 @@ class TelegramNotifier:
         except Exception:
             logger.exception("[TG] failed to send notification")
 
-    async def send(self, text: str) -> None:
-        await asyncio.to_thread(self._send_sync, text)
+    async def send(self, text: str, table: str = "") -> None:
+        await asyncio.to_thread(self._send_sync, text, table)
 
     async def startup(self, mode: str) -> None:
         await self.send(f"BOT STARTED\nMode: {mode}\nSymbols: {', '.join(settings.symbols)}")

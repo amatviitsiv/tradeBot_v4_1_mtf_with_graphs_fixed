@@ -221,3 +221,54 @@ def test_drawdown_closes_both_legs_and_retries_until_flat(setup, tmp_path, monke
         await bot.tick()
         assert await bot.executor.flat()
     asyncio.run(go())
+
+
+def test_margin_warning_once_a_day(setup):
+    async def go():
+        fake, make = setup
+        ex = make()
+        await ex.start()
+        await rebalance(ex)
+        assert await ex.watch(PX) == []
+        high = {**PX, "BTCUSDT": 1000.0}
+        assert "SPOT_BUDGET" in (await ex.watch(high))[0] and await ex.watch(high) == []
+    asyncio.run(go())
+
+
+def test_rebalance_report_goes_to_telegram(tmp_path, monkeypatch):
+    import json
+
+    import live_runner
+    import telegram_notifier
+    sent = []
+
+    class Reply:
+        status = 200
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *a: None
+
+    monkeypatch.setattr(telegram_notifier.urllib.request, "urlopen",
+                        lambda r, timeout: sent.append(json.loads(r.data)) or Reply())
+
+    async def go():
+        bot = live_runner.Bot(tmp_path / "t.json")
+        bot.tg.enabled, bot.tg.token, bot.tg.chat_id = True, "x", "1"
+
+        async def targets(day):
+            return {"ETHUSDT": 0.2}, {}
+
+        async def quotes():
+            return PX, 100.0
+        monkeypatch.setattr(bot, "targets", targets)
+        monkeypatch.setattr(bot, "quotes", quotes)
+        await bot.rebalance(0)
+        await bot.say("a < b")
+        await bot.tg.send("x", "строка <&>\n" * 900)
+    asyncio.run(go())
+    print(sent[0]["text"])
+    text = sent[0]["text"]
+    assert sent[0]["parse_mode"] == "HTML" and "Ребаланс: ордеров 2" in text and "Из чего сложилось" in text
+    table = text.split("<pre>")[1]
+    assert "ETH " in table and max(map(len, table.splitlines())) <= 42
+    assert "parse_mode" not in sent[1] and "a < b" in sent[1]["text"]
+    assert len(sent[2]["text"].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")) < 4096
