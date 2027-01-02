@@ -35,7 +35,7 @@ def now_ms() -> int:
 
 
 def status_text(equity: float, state: dict, positions: list[tuple[str, float, float]], prices: dict[str, float],
-                spot: float, account: Account | None, start: float) -> str:
+                spot: float, account: Account | None, start: float, spot_btc: float = 0.0) -> str:
     """Отчёт --status. account есть только у виртуального счёта; строки «Из чего сложилось» дают итог точно."""
     peak = max(state.get("peak", equity), equity)
     lines = [f"Счёт {equity:.2f} USDT, просадка от максимума {1 - equity / peak:.2%} "
@@ -52,10 +52,11 @@ def status_text(equity: float, state: dict, positions: list[tuple[str, float, fl
                   f"  спот BTC и закрытые сделки  {total - unrealized - account.funding + account.costs:+10.2f}",
                   f"  funding                     {account.funding:+10.2f}",
                   f"  комиссии и проскальзывание  {-account.costs:+10.2f}"]
-        if account.spot:
-            short = -account.qty.get(BTC, 0.0)
-            lines += ["", f"Спот BTC: {account.spot:.5f} BTC = {account.spot * spot:.2f} USDT, шорт фьючерса "
-                          f"{short:.3f} BTC, разница {(account.spot - short) * spot:+.2f} USDT"]
+        spot_btc = account.spot
+    if spot_btc:
+        short = -sum(q for s, q, _ in positions if s == BTC)
+        lines += ["", f"Спот BTC: {spot_btc:.5f} BTC = {spot_btc * spot:.2f} USDT, шорт фьючерса "
+                      f"{short:.3f} BTC, разница {(spot_btc - short) * spot:+.2f} USDT"]
     lines += ["", f"Фьючерсы, позиций {len(rows)}:",
               f"  {'монета':<14}{'':<6}{'размер':>10}{'вход':>13}{'цена':>13}{'прибыль':>10}{'ход':>8}"]
     for s, q, entry, px in sorted(rows, key=lambda r: -abs(r[1] * r[3])):
@@ -78,7 +79,7 @@ class Bot:
         self.feed = Feed(self.data, Path("data/live/funding.pkl"))
         self.private = None if mode == "paper" else BinanceREST()
         self.executor = (PaperExecutor(self.state, settings.paper_equity) if mode == "paper"
-                         else FuturesExecutor(self.private, self.state))
+                         else FuturesExecutor(self.private, self.state, settings.spot_budget))
 
     async def connect(self) -> None:
         await self.data.connect()
@@ -128,7 +129,7 @@ class Bot:
     async def tick(self) -> None:
         prices, spot = await self.quotes()
         if self.state.data.get("halted"):
-            if await self.executor.held():          # закрытие могло пройти не полностью
+            if not await self.executor.flat():      # закрытие могло пройти не полностью
                 await self.executor.flatten(prices, spot)
             return
         for event in await self.executor.watch(prices):
@@ -182,7 +183,8 @@ class Bot:
             prices, spot = await self.quotes()
             print(status_text(await self.executor.equity(prices, spot), self.state.data,
                               await self.executor.positions(), prices, spot,
-                              getattr(self.executor, "account", None), settings.paper_equity))
+                              getattr(self.executor, "account", None), settings.paper_equity,
+                              0.0 if self.mode == "paper" else self.executor.spot.btc))
         finally:
             await self.close()
 

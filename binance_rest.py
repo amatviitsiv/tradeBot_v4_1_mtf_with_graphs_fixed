@@ -24,6 +24,8 @@ class BinanceREST:
         self.client: AsyncClient | None = None
 
     async def connect(self) -> None:
+        self.spot_url = ("https://demo-api.binance.com/api" if settings.binance_testnet and not self.public
+                         else "https://api.binance.com/api")
         AsyncClient.FUTURES_TESTNET_URL = "https://demo-fapi.binance.com/fapi"
         self.client = await AsyncClient.create(
             api_key=None if self.public else settings.binance_api_key or None,
@@ -98,3 +100,7 @@ class BinanceREST:
         version = "v3" if path in {"account", "positionRisk"} else "v1"
         base = client.FUTURES_TESTNET_URL if client.testnet else client.FUTURES_URL
         return await client._request(method, f"{base}/{version}/{path}", True, True, data=params)
+
+    async def signed_spot(self, method: str, path: str, **params: Any) -> Any:
+        """То же для спота, тоже без повторов."""
+        return await self._require_client()._request(method, f"{self.spot_url}/v3/{path}", True, True, data=params)

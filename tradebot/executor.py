@@ -8,7 +8,8 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
 
-from tradebot.account import BTC, STOP, Account, Rules, plan
+from tradebot.account import BTC, STOP, Account, Rules, plan, spot_delta
+from tradebot.spot_leg import MIN_ORDER, SpotLeg
 
 logger = logging.getLogger(__name__)
 LEVERAGE = 5            # лимит биржи на монету, не размер позиции; с запасом больше MAX_GROSS
@@ -48,6 +49,9 @@ class PaperExecutor:
     async def held(self) -> dict[str, float]:
         return dict(self.account.qty)
 
+    async def flat(self) -> bool:
+        return not self.account.qty and not self.account.spot
+
     async def positions(self) -> list[tuple[str, float, float]]:
         """(символ, количество со знаком, средняя цена входа)."""
         return [(s, q, self.account.entry[s]) for s, q in self.account.qty.items()]
@@ -86,14 +90,14 @@ class PaperExecutor:
 
 
 class FuturesExecutor:
-    """Только фьючерсы, One-way режим. Спот-нога здесь не исполняется.
+    """Фьючерсы в режиме One-way и, если задан SPOT_BUDGET, спот BTC под шорт (см. spot_leg).
 
     Аварийные стопы стоят на бирже. Бот управляет всем фьючерсным счётом, поэтому
     при первом запуске счёт должен быть без позиций.
     """
-    carry_supported = False
 
-    def __init__(self, rest: Any, state: State) -> None:
+    def __init__(self, rest: Any, state: State, spot_budget: float = 0.0) -> None:
+        self.spot = SpotLeg(rest, state, spot_budget)
         self.rest, self.state, self.ticks, self.open = rest, state, {}, set()
 
     async def start(self) -> None:
@@ -105,6 +109,14 @@ class FuturesExecutor:
                 raise RuntimeError("На фьючерсном счёте уже есть позиции. Закройте их или дайте боту отдельный счёт")
             self.state.data["owned"] = True
             self.state.save()
+        await self.spot.start()
+
+    @property
+    def carry_supported(self) -> bool:
+        return self.spot.active
+
+    async def _margin(self) -> float:
+        return float((await self.rest.signed("get", "account"))["totalMarginBalance"])
 
     async def _load_symbols(self) -> None:
         """Справочник биржи, где стоят ордера: у демо список торгуемых монет короче, чем у основной."""
@@ -123,7 +135,10 @@ class FuturesExecutor:
             self.state.save()
 
     async def equity(self, prices: dict[str, float], spot: float) -> float:
-        return float((await self.rest.signed("get", "account"))["totalMarginBalance"])
+        return await self._margin() + self.spot.value(spot)
+
+    async def flat(self) -> bool:
+        return self.spot.flat and not await self.held()
 
     async def held(self) -> dict[str, float]:
         rows = await self.rest.signed("get", "positionRisk")
@@ -148,12 +163,22 @@ class FuturesExecutor:
 
     async def rebalance(self, weights: dict[str, float], carry: float, prices: dict[str, float], spot: float,
                         rules: dict[str, Rules], band: float) -> int:
-        """До трёх проходов: каждый заново читает позиции, поэтому потерянный ответ не удвоит ордер."""
+        """До трёх проходов: каждый заново читает позиции, поэтому потерянный ответ не удвоит ордер.
+
+        Сначала спот, потом шорт под фактически купленное, потом сверка двух ног.
+        """
         await self._load_symbols()
         skipped = sorted(s for s, w in weights.items() if s not in self.open and abs(w) >= band)
         if skipped:
             logger.warning("Нет торгов на этой бирже, пропускаю: %s", ", ".join(skipped))
-        equity, sent = await self.equity(prices, spot), 0
+        equity, sent, trend = await self.equity(prices, spot), 0, weights.get(BTC, 0.0)
+        if self.spot.active:
+            await self.spot.settle()
+            delta = spot_delta(self.spot.target(carry, equity, spot), self.spot.btc, spot)
+            if delta:
+                sent += await self.spot.trade(delta, spot)
+            if self.spot.btc * spot >= MIN_ORDER:
+                weights = {**weights, BTC: trend - self.spot.btc * prices[BTC] / equity}
         for _ in range(3):
             targets = {s: w for s, w in weights.items() if s in self.open}
             orders = plan(targets, await self.held(), prices, equity, rules, band)
@@ -171,8 +196,30 @@ class FuturesExecutor:
                     logger.error("%s: ордер не принят: %s", symbol, exc)
             if not failed:
                 break
+        held = await self.held()
+        balanced = True
+        if self.spot.active:
+            step = float(self.ticks[BTC][1])
+            slack = 1.5 * max(band * equity, rules.get(BTC, Rules()).min_notional, step * prices[BTC])
+            balanced = await self._match_legs(trend * equity / prices[BTC], held.get(BTC, 0.0), prices[BTC], spot, slack)
         await self.protect(prices)
+        self.state.data["btc_futures"] = held.get(BTC, 0.0)
+        self.state.save()
+        gross, margin = sum(abs(q) * prices.get(s, 0.0) for s, q in held.items()), await self._margin()
+        if gross > 3 * margin:
+            logger.warning("Мало маржи: позиций на %.0f при %.0f USDT на фьючерсах. "
+                           "Переведите USDT со спота на фьючерсный кошелёк", gross, margin)
+        if not balanced:
+            raise RuntimeError("шорт BTC больше нужного и не уменьшился, повторю ребаланс")
         return sent
+
+    async def _match_legs(self, trend_qty: float, held: float, price: float, spot: float, slack: float) -> bool:
+        """Спот без шорта сразу продаём. False: лишним оказался шорт."""
+        extra = self.spot.btc - (trend_qty - held)
+        if extra * price > slack and self.spot.btc * spot >= MIN_ORDER:
+            logger.error("Шорт BTC меньше спота на %.5f BTC, продаю лишний спот", extra)
+            await self.spot.trade(-min(extra, self.spot.btc), spot)
+        return extra * price >= -slack
 
     async def protect(self, prices: dict[str, float]) -> None:
         """Ровно один свежий стоп на позицию; без стопа позиция закрывается."""
@@ -183,6 +230,8 @@ class FuturesExecutor:
                 await self.rest.signed("delete", "algoOrder", clientAlgoId=r["clientAlgoId"])
         stamp = int(time.time())
         for symbol, q in (await self.held()).items():
+            if symbol == BTC and q < 0 and self.spot.btc * prices[BTC] >= MIN_ORDER:
+                continue        # шорт закрыт спотом: стоп оставил бы спот без пары
             stop = prices[symbol] * (1 - STOP if q > 0 else 1 + STOP)
             try:
                 await self.rest.signed("post", "algoOrder", algoType="CONDITIONAL", symbol=symbol,
@@ -194,9 +243,28 @@ class FuturesExecutor:
                 await self._market(symbol, -q, True)
 
     async def watch(self, prices: dict[str, float]) -> list[str]:
-        return []
+        """Две ноги связки разошлись между ребалансами: вернуть их на место внеочередным ребалансом."""
+        if not self.spot.active:
+            return []
+        reason = "ордер на споте прояснился с задержкой" if await self.spot.settle() else ""
+        expected = self.state.data.get("btc_futures")
+        if not reason and not self.spot.flat and expected is not None:
+            if abs((await self.held()).get(BTC, 0.0) - expected) > 0.1 * self.spot.btc:
+                reason = "позиция BTC на фьючерсах изменилась без участия бота"
+        if not reason:
+            return []
+        self.state.data["day"] = 0
+        self.state.save()
+        return [f"Внеочередной ребаланс: {reason}"]
 
     async def flatten(self, prices: dict[str, float], spot: float) -> None:
+        """Одна неудача не мешает закрыть остальное; недозакрытое повторяется на следующем цикле."""
+        await self.spot.settle()
         for symbol, q in (await self.held()).items():
-            await self._market(symbol, -q, True)
+            try:
+                await self._market(symbol, -q, True)
+            except Exception as exc:
+                logger.error("%s: не закрыта: %s", symbol, exc)
+        if not self.spot.flat:
+            await self.spot.trade(-self.spot.btc, spot)
         await self.protect(prices)

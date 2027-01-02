@@ -49,6 +49,12 @@ def plan(targets: dict[str, float], held: dict[str, float], prices: dict[str, fl
     return sorted(orders, key=lambda o: not o[2])
 
 
+def spot_delta(want: float, now: float, price: float) -> float:
+    """На сколько BTC изменить спот; 0, если он и так близко к цели."""
+    delta = want - now
+    return delta if abs(delta) > SPOT_BAND * max(want, now) and abs(delta) * price >= 5 else 0.0
+
+
 @dataclass
 class Account:
     cash: float
@@ -103,9 +109,9 @@ class Account:
                   rules: dict[str, Rules], band: float) -> list[tuple[str, float, bool]]:
         """Спот и его шорт меняются вместе: шорт равен фактическому споту, а не цели."""
         equity = self.equity(prices, spot_price)
-        want = carry * equity / spot_price
-        if abs(want - self.spot) > SPOT_BAND * max(want, self.spot) and abs(want - self.spot) * spot_price >= 5:
-            self.trade_spot(want - self.spot, spot_price)
+        delta = spot_delta(carry * equity / spot_price, self.spot, spot_price)
+        if delta:
+            self.trade_spot(delta, spot_price)
         total = dict(weights)
         if self.spot:
             total[BTC] = total.get(BTC, 0.0) - self.spot * prices[BTC] / equity
